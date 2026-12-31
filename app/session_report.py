@@ -25,22 +25,66 @@ REPORT_SCHEMA = {
             "type": "string",
             "description": "2-4 sentence summary of what was discussed this session.",
         },
-        "grammar_errors": {
+        "corrections": {
             "type": "array",
-            "items": {"type": "string"},
-            "description": "Grammar or phrasing issues observed this session, one short description each.",
+            "description": (
+                "Grammar or phrasing issues the student made this session, most important "
+                "first. Exactly one rule per item: if a sentence has several errors, split it "
+                "into items and quote only the relevant fragment. Merge repeated instances of "
+                "the same rule. Empty if there were none."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "Short name of the rule or issue, e.g. 'Past simple of irregular verbs'.",
+                    },
+                    "said": {
+                        "type": "string",
+                        "description": "The student's exact words, quoted from the transcript, without quotation marks.",
+                    },
+                    "correct": {
+                        "type": "string",
+                        "description": "The same phrase, corrected and natural, without quotation marks.",
+                    },
+                    "explanation": {
+                        "type": "string",
+                        "description": "Why it is wrong or unnatural and the rule to apply, in 1-2 sentences.",
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["high", "medium", "low"],
+                        "description": (
+                            "high: hurts comprehension or is a basic or repeated error; "
+                            "medium: clear error, still understandable; low: only sounds unnatural."
+                        ),
+                    },
+                },
+                "required": ["topic", "said", "correct", "explanation", "priority"],
+                "additionalProperties": False,
+            },
         },
-        "vocab_gaps": {
+        "vocabulary": {
             "type": "array",
-            "items": {"type": "string"},
-            "description": "English words/phrases the student didn't know and said in Spanish instead.",
+            "description": "Words/phrases the student didn't know in English and said in Spanish instead.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "spanish": {"type": "string", "description": "What the student said in Spanish."},
+                    "english": {"type": "string", "description": "The English equivalent."},
+                    "example": {"type": "string", "description": "A short example sentence in English."},
+                },
+                "required": ["spanish", "english", "example"],
+                "additionalProperties": False,
+            },
         },
         "recommendations": {
             "type": "string",
             "description": "2-4 concrete, actionable recommendations of what to practice next.",
         },
     },
-    "required": ["transcript_summary", "grammar_errors", "vocab_gaps", "recommendations"],
+    "required": ["transcript_summary", "corrections", "vocabulary", "recommendations"],
     "additionalProperties": False,
 }
 
@@ -105,7 +149,7 @@ def _generate_report_text_anthropic(model_id: str, prompt: str) -> dict:
     client = _get_anthropic_client()
     response = client.messages.create(
         model=model_id,
-        max_tokens=2048,
+        max_tokens=8192,
         messages=[{"role": "user", "content": prompt}],
         output_config={"format": {"type": "json_schema", "schema": REPORT_SCHEMA}},
     )
@@ -127,7 +171,9 @@ def generate_report(
     prompt = (
         "Below is the transcript of an English conversation practice session between "
         "an AI teacher and a Spanish-speaking student. Write a session report for the "
-        f"student.\n\nTranscript:\n{transcript}"
+        "student. Only report the student's own mistakes, never the teacher's. The "
+        "student's lines are speech transcriptions, so ignore punctuation, casing and "
+        f"spelling.\n\nTranscript:\n{transcript}"
     )
 
     if provider == "openai":
@@ -136,6 +182,13 @@ def generate_report(
         report = _generate_report_text_anthropic(model_id, prompt)
     else:
         raise ValueError(f"Proveedor de modelo desconocido: {provider}")
+
+    # Versión en texto plano de lo anterior: es lo que se guarda en la base y lo que
+    # alimenta la memoria entre sesiones (ver db.get_memory_summary).
+    report["grammar_errors"] = [
+        f"“{item['said']}” → “{item['correct']}”: {item['explanation']}" for item in report["corrections"]
+    ]
+    report["vocab_gaps"] = [f"{item['english']} ({item['spanish']})" for item in report["vocabulary"]]
 
     report["pronunciation_scores"] = _aggregate_pronunciation(pronunciation_scores)
     # Sin timestamps locales (gpt-4o-transcribe no los soporta, ver stt.py), la fluidez

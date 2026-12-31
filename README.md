@@ -26,4 +26,8 @@ Abre `http://127.0.0.1:7860` en el navegador.
 
 > **Nota:** el componente de audio de Gradio crashea la pestaña en Brave (probado en este proyecto). Usa Chromium/Chrome o Firefox mientras no se investigue más a fondo.
 
+## Guía para un tutor de IA
+
+Al terminar la sesión, debajo del reporte aparece **Descargar guía para tutor de IA (.md)**. Pásale ese archivo a cualquier agente de IA (Claude, ChatGPT, etc.) y hará de tutor sobre los errores de esa sesión: los explica, muestra la forma correcta, practica contigo y termina con una evaluación calificada.
+
 Ver `prompt_maestro_app_speaking_ingles.md` (carpeta padre) para la especificación completa del proyecto.

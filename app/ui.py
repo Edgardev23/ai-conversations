@@ -18,6 +18,7 @@ from app.session_report import DEFAULT_REPORT_MODEL, REPORT_MODELS, generate_rep
 from app.stt import transcribe_audio
 from app.teacher_llm import DEFAULT_PERSONA, get_teacher_turn
 from app.tts import synthesize_speech
+from app.tutor_guide import write_tutor_guide
 from app.ui_html import HEADER_HTML, PERSONA_META, render_conversation, render_persona_cards
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
@@ -226,21 +227,23 @@ def handle_end_session(
     history: list[dict],
     model_key: str,
 ):
+    """Devuelve (report_output, tutor_guide_btn)."""
+    no_guide = gr.update(value=None, visible=False)
     if not history:
-        return "No hubo conversación que reportar todavía."
+        return "No hubo conversación que reportar todavía.", no_guide
 
     pronunciation_scores = collect_scores(session_id)
 
     try:
         report = generate_report(history, pronunciation_scores, model_key=model_key)
     except Exception:
-        return "⚠️ No se pudo generar el reporte (problema de conexión con la API). Intenta de nuevo."
+        return "⚠️ No se pudo generar el reporte (problema de conexión con la API). Intenta de nuevo.", no_guide
 
     db.end_session(session_id)
     user_id = db.get_or_create_default_user()
     db.save_session_report(session_id, user_id, report)
 
-    return _format_report(report)
+    return _format_report(report), gr.update(value=write_tutor_guide(report), visible=True)
 
 
 def build_app() -> gr.Blocks:
@@ -324,6 +327,10 @@ def build_app() -> gr.Blocks:
                 end_session_btn = gr.Button("Terminar sesión", elem_classes=["end-session-btn"])
 
         report_output = gr.Markdown(label="Reporte final")
+        # aparece junto con el reporte (ver app/tutor_guide.py)
+        tutor_guide_btn = gr.DownloadButton(
+            "Descargar guía para tutor de IA (.md)", visible=False, elem_id="tutor-guide-btn"
+        )
 
         for key, trigger_btn in persona_triggers.items():
             trigger_btn.click(
@@ -420,7 +427,7 @@ def build_app() -> gr.Blocks:
         end_session_btn.click(
             handle_end_session,
             inputs=[session_id_state, history_state, report_model_dropdown],
-            outputs=[report_output],
+            outputs=[report_output, tutor_guide_btn],
         )
 
         # Autoscroll del panel de chat: #chat-scroll-anchor (ver app/ui_html.py)

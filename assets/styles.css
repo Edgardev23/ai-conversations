@@ -692,8 +692,9 @@ html[data-theme="dark"] {
   display: none !important;
 }
 
-/* salta el resto del audio del usuario y da paso a la respuesta del profesor */
-#respond-now-btn {
+/* acciones secundarias: saltar a la respuesta del profesor / descargar la guía */
+#respond-now-btn,
+#tutor-guide-btn {
   background: var(--accent-gradient) !important;
   color: #fff !important;
   font-weight: 800 !important;
@@ -702,7 +703,8 @@ html[data-theme="dark"] {
   box-shadow: var(--shadow-soft), var(--shadow-inner-highlight) !important;
 }
 
-#respond-now-btn:hover {
+#respond-now-btn:hover,
+#tutor-guide-btn:hover {
   filter: brightness(1.08);
 }
 
