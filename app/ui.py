@@ -29,17 +29,23 @@ DURATION_WARNING_TEXT = (
 )
 
 
-def _keep_user_audio(audio_path: str) -> str:
+def _keep_user_audio(audio_path: str, previous_path: str | None) -> tuple[str, str]:
     """Copia la grabación a un archivo propio de la app.
 
     El path que entrega el micrófono vive en el caché de entradas de Gradio y se
     limpia junto con el componente; con la copia el reproductor de "Tu último
     mensaje" conserva el audio igual que el del profesor.
+
+    `previous_path` es la copia del turno anterior (rastreada en gr.State): la
+    borramos acá porque este turno la reemplaza, para no dejar un WAV huérfano
+    por turno en el directorio temporal del sistema.
     """
+    if previous_path:
+        Path(previous_path).unlink(missing_ok=True)
     with tempfile.NamedTemporaryFile(suffix=Path(audio_path).suffix or ".wav", delete=False) as tmp:
         kept_path = tmp.name
     shutil.copyfile(audio_path, kept_path)
-    return kept_path
+    return kept_path, kept_path
 
 
 def _format_report(report: dict) -> str:
@@ -76,6 +82,7 @@ def handle_turn(
     session_start: float | None,
     duration_notice: str,
     persona_key: str,
+    teacher_audio_path: str | None,
 ):
     history = history or []
     pronunciation_scores = pronunciation_scores or []
@@ -86,6 +93,13 @@ def handle_turn(
         # escribir con el mismo contenido en un path distinto, autoplay se
         # dispararía de nuevo justo cuando llega la respuesta del profesor.
         # El None de mic_input lo limpia para que quede listo para el siguiente turno.
+        #
+        # El audio del profesor del turno anterior (teacher_audio_path, rastreado
+        # en gr.State) sí se borra acá: este turno lo reemplaza en pantalla
+        # (incluso cuando reply_audio queda en None por un error de síntesis), así
+        # que no hay motivo para dejarlo huérfano en el directorio temporal.
+        if teacher_audio_path:
+            Path(teacher_audio_path).unlink(missing_ok=True)
         return (
             history,
             render_conversation(history, persona_key),
@@ -99,6 +113,7 @@ def handle_turn(
             duration_notice,
             duration_notice,
             error,
+            reply_audio,
         )
 
     if audio_path is None:
@@ -196,6 +211,11 @@ def build_app() -> gr.Blocks:
         session_start_state = gr.State(None)  # timestamp del primer turno (Fase 10)
         duration_notice_state = gr.State("")  # aviso de duración, una vez mostrado se mantiene
         persona_state = gr.State(DEFAULT_PERSONA)  # alimenta lo mismo que antes el dropdown
+        # rastrean el WAV temporal vigente de cada reproductor para poder borrar
+        # el del turno anterior apenas este turno lo reemplaza (ver _keep_user_audio
+        # y handle_turn) — si no, cada turno deja dos archivos huérfanos en /tmp.
+        user_audio_path_state = gr.State(None)
+        teacher_audio_path_state = gr.State(None)
 
         duration_notice_output = gr.Markdown(elem_id="duration-notice")
         error_output = gr.Markdown(elem_id="error-notice")
@@ -268,8 +288,8 @@ def build_app() -> gr.Blocks:
         # este output en todo el turno — handle_turn ya no la vuelve a tocar.
         mic_input.stop_recording(
             _keep_user_audio,
-            inputs=[mic_input],
-            outputs=[user_audio],
+            inputs=[mic_input, user_audio_path_state],
+            outputs=[user_audio, user_audio_path_state],
             queue=False,
         )
 
@@ -284,6 +304,7 @@ def build_app() -> gr.Blocks:
                 session_start_state,
                 duration_notice_state,
                 persona_state,
+                teacher_audio_path_state,
             ],
             outputs=[
                 history_state,
@@ -298,6 +319,7 @@ def build_app() -> gr.Blocks:
                 duration_notice_state,
                 duration_notice_output,
                 error_output,
+                teacher_audio_path_state,
             ],
             # "full" (el default) pinta una insignia "processing | Xs" completa
             # sobre cada output pendiente a la vez (bubble, audio del usuario,
