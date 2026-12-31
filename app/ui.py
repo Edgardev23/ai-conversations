@@ -22,6 +22,38 @@ from app.ui_html import HEADER_HTML, PERSONA_META, render_conversation, render_p
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
+# Fondo de la página completa. Va en <head> y no en styles.css porque Gradio
+# prefija ese CSS con .gradio-container y nunca alcanza a html/body. El color
+# debe coincidir con --bg-app de styles.css. <gradio-app> se incluye porque
+# Gradio le pone por JS un fondo inline con el color de su propio tema.
+PAGE_HEAD = "<style>html, body, gradio-app { background: #0b1120 !important; margin: 0; }</style>"
+
+
+def _pause_js(*elem_ids: str, before: str = "") -> str:
+    """JS que pausa los reproductores indicados. El <audio> que suena lo crea
+    wavesurfer dentro de un shadow DOM, así que un querySelector('#id audio')
+    no lo encuentra. `before` es JS que corre antes de pausar.
+    """
+    selector = ", ".join(f"#{elem_id} *" for elem_id in elem_ids)
+    return f"""
+    () => {{
+        {before}
+        document.querySelectorAll('{selector}').forEach((el) => {{
+            if (el.shadowRoot) {{ el.shadowRoot.querySelectorAll('audio').forEach((a) => a.pause()); }}
+        }});
+    }}
+    """
+
+
+PAUSE_USER_AUDIO_JS = _pause_js("user-audio")
+# window.micRecording cubre la carrera en la que el audio del profesor ya venía en
+# camino al empezar a grabar: arranca después de silenciar todo, y se corta ahí.
+RECORDING_STARTED_JS = _pause_js("user-audio", "teacher-audio", before="window.micRecording = true;")
+RECORDING_STOPPED_JS = "() => { window.micRecording = false; }"
+TEACHER_PLAY_WHILE_RECORDING_JS = _pause_js(
+    "teacher-audio", before="if (!window.micRecording) { return; }"
+)
+
 SESSION_WARNING_SECONDS = 15 * 60
 DURATION_WARNING_TEXT = (
     "⏰ Llevas unos 15-20 minutos en esta sesión. Puedes seguir si quieres, "
@@ -29,7 +61,7 @@ DURATION_WARNING_TEXT = (
 )
 
 
-def _keep_user_audio(audio_path: str, previous_path: str | None) -> tuple[str, str]:
+def _keep_user_audio(audio_path: str, previous_path: str | None):
     """Copia la grabación a un archivo propio de la app.
 
     El path que entrega el micrófono vive en el caché de entradas de Gradio y se
@@ -39,13 +71,33 @@ def _keep_user_audio(audio_path: str, previous_path: str | None) -> tuple[str, s
     `previous_path` es la copia del turno anterior (rastreada en gr.State): la
     borramos acá porque este turno la reemplaza, para no dejar un WAV huérfano
     por turno en el directorio temporal del sistema.
+
+    También abre la espera del turno: user_audio_done=False y botón "Responder
+    Ahora" visible (ver _release_teacher_audio), y descarta una respuesta
+    anterior que haya llegado durante la grabación.
     """
     if previous_path:
         Path(previous_path).unlink(missing_ok=True)
     with tempfile.NamedTemporaryFile(suffix=Path(audio_path).suffix or ".wav", delete=False) as tmp:
         kept_path = tmp.name
     shutil.copyfile(audio_path, kept_path)
-    return kept_path, kept_path
+    return kept_path, kept_path, False, gr.update(visible=True), None
+
+
+def _release_teacher_audio(user_audio_done: bool, pending_path: str | None):
+    """Entrega el audio del profesor (que se autorreproduce) solo cuando ya
+    está listo Y el del usuario terminó o se saltó con "Responder Ahora".
+
+    Se llama después de cada uno de esos dos sucesos, que pueden llegar en
+    cualquier orden: el segundo en ocurrir es el que lo libera.
+    Devuelve (teacher_audio, pending_teacher_audio, respond_now_btn).
+    """
+    if pending_path and not user_audio_done:
+        return gr.skip(), gr.skip(), gr.skip()
+    if pending_path:
+        return pending_path, None, gr.update(visible=False)
+    # nada pendiente: la respuesta aún no llega o el turno falló
+    return gr.skip(), gr.skip(), gr.update(visible=False)
 
 
 def _format_report(report: dict) -> str:
@@ -102,7 +154,7 @@ def handle_turn(
             history,
             render_conversation(history, persona_key),
             gr.skip(),
-            reply_audio,
+            None,  # teacher_audio: lo llena _release_teacher_audio cuando toque
             None,
             session_id,
             memory_summary,
@@ -110,6 +162,7 @@ def handle_turn(
             duration_notice,
             duration_notice,
             error,
+            reply_audio,
             reply_audio,
         )
 
@@ -207,6 +260,9 @@ def build_app() -> gr.Blocks:
         # y handle_turn) — si no, cada turno deja dos archivos huérfanos en /tmp.
         user_audio_path_state = gr.State(None)
         teacher_audio_path_state = gr.State(None)
+        # turno de reproducción: el profesor espera a que termine el audio del usuario
+        user_audio_done_state = gr.State(True)
+        pending_teacher_audio_state = gr.State(None)
 
         duration_notice_output = gr.Markdown(elem_id="duration-notice")
         error_output = gr.Markdown(elem_id="error-notice")
@@ -232,13 +288,17 @@ def build_app() -> gr.Blocks:
                 # para que el estudiante pueda volver a escuchar lo que dijo;
                 # autoplay=True porque se llena apenas se suelta el botón de
                 # grabar (handler instantáneo más abajo) y debe sonar enseguida.
-                # El JS de demo.load() lo pausa en cuanto arranca teacher_audio.
+                # El audio del profesor espera a que éste termine (_release_teacher_audio).
                 user_audio = gr.Audio(
                     label="Tu último mensaje (escúchate)",
                     elem_id="user-audio",
                     buttons=[],
                     editable=False,
                     autoplay=True,
+                )
+
+                respond_now_btn = gr.Button(
+                    "Responder Ahora", visible=False, elem_id="respond-now-btn"
                 )
 
                 report_model_dropdown = gr.Dropdown(
@@ -271,6 +331,18 @@ def build_app() -> gr.Blocks:
                 outputs=[persona_state, persona_cards_html],
             )
 
+        # Al empezar a grabar se silencia todo. user_audio_done=False retiene
+        # además una respuesta que siguiera en camino, y la pendiente de sonar se
+        # descarta (su texto ya está en el chat): el turno nuevo la reemplaza.
+        mic_input.start_recording(None, None, None, js=RECORDING_STARTED_JS)
+        mic_input.stop_recording(None, None, None, js=RECORDING_STOPPED_JS)
+        mic_input.start_recording(
+            lambda: (False, None, gr.update(visible=False)),
+            outputs=[user_audio_done_state, pending_teacher_audio_state, respond_now_btn],
+            queue=False,
+            show_progress="hidden",
+        )
+
         # Handler instantáneo: muestra (y autorreproduce) el audio recién
         # grabado en "Tu último mensaje" apenas se suelta el botón, sin esperar
         # a que handle_turn termine STT -> LLM -> TTS. queue=False lo saca de
@@ -280,9 +352,23 @@ def build_app() -> gr.Blocks:
         mic_input.stop_recording(
             _keep_user_audio,
             inputs=[mic_input, user_audio_path_state],
-            outputs=[user_audio, user_audio_path_state],
+            outputs=[
+                user_audio,
+                user_audio_path_state,
+                user_audio_done_state,
+                respond_now_btn,
+                pending_teacher_audio_state,
+            ],
             queue=False,
         )
+
+        release_args = {
+            "fn": _release_teacher_audio,
+            "inputs": [user_audio_done_state, pending_teacher_audio_state],
+            "outputs": [teacher_audio, pending_teacher_audio_state, respond_now_btn],
+            "queue": False,
+            "show_progress": "hidden",
+        }
 
         mic_input.stop_recording(
             handle_turn,
@@ -309,6 +395,7 @@ def build_app() -> gr.Blocks:
                 duration_notice_output,
                 error_output,
                 teacher_audio_path_state,
+                pending_teacher_audio_state,
             ],
             # "full" (el default) pinta una insignia "processing | Xs" completa
             # sobre cada output pendiente a la vez (bubble, audio del usuario,
@@ -316,7 +403,19 @@ def build_app() -> gr.Blocks:
             # barra de carga discreta, suficiente para saber que algo está
             # pasando sin tapar el audio del usuario que ya es reproducible.
             show_progress="minimal",
-        )
+        ).then(**release_args)
+
+        # `stop` = la reproducción llegó al final (pausar a mano no cuenta: ahí
+        # el profesor sigue esperando a que se reanude o se pulse el botón).
+        user_audio.stop(
+            lambda: True, outputs=[user_audio_done_state], queue=False, show_progress="hidden"
+        ).then(**release_args)
+
+        # Si la respuesta aún no está lista, sonará en cuanto llegue.
+        respond_now_btn.click(None, None, None, js=PAUSE_USER_AUDIO_JS)
+        respond_now_btn.click(
+            lambda: True, outputs=[user_audio_done_state], queue=False, show_progress="hidden"
+        ).then(**release_args)
 
         end_session_btn.click(
             handle_end_session,
@@ -343,20 +442,13 @@ def build_app() -> gr.Blocks:
             """,
         )
 
-        # Evento `play` propio de Gradio (no el evento nativo del <audio> del
-        # DOM): dispara quando el reproductor del profesor efectivamente
-        # arranca, sin importar el mecanismo interno (autoplay, backend
-        # WebAudio del waveform, etc.) que un listener a nivel de document no
-        # garantiza captar igual en todos los casos.
-        teacher_audio.play(
-            None,
-            None,
-            None,
-            js="() => { document.querySelectorAll('#user-audio audio').forEach((a) => a.pause()); }",
-        )
+        # Si el usuario estaba volviendo a escuchar su audio cuando arranca el del
+        # profesor (p. ej. al repetir la última respuesta), lo pausamos.
+        teacher_audio.play(None, None, None, js=PAUSE_USER_AUDIO_JS)
+        teacher_audio.play(None, None, None, js=TEACHER_PLAY_WHILE_RECORDING_JS)
 
     return demo
 
 
 if __name__ == "__main__":
-    build_app().launch(css_paths=[ASSETS_DIR / "styles.css"])
+    build_app().launch(css_paths=[ASSETS_DIR / "styles.css"], head=PAGE_HEAD)

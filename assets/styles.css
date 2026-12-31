@@ -49,11 +49,8 @@ html[data-theme="dark"] {
 /* ==========================================================================
    Base: tipografía y fondo general de la app
    ========================================================================== */
-html, body {
-  background: var(--bg-app) !important;
-  margin: 0;
-}
-
+/* El fondo de html/body va en PAGE_HEAD (app/ui.py): Gradio prefija todas estas
+   reglas con .gradio-container, así que acá un selector `html, body` no aplica. */
 .gradio-container {
   font-family: 'Nunito', 'Segoe UI', sans-serif !important;
   background: var(--bg-app) !important;
@@ -444,6 +441,7 @@ html, body {
 }
 
 .mic-label {
+  text-align: center;
   font-weight: 800;
   font-size: 1.1rem;
   color: var(--text-primary);
@@ -692,6 +690,20 @@ html, body {
 /* sin audio todavía: la tarjeta no debería ocupar espacio */
 #user-audio:not(:has(.component-wrapper)) {
   display: none !important;
+}
+
+/* salta el resto del audio del usuario y da paso a la respuesta del profesor */
+#respond-now-btn {
+  background: var(--accent-gradient) !important;
+  color: #fff !important;
+  font-weight: 800 !important;
+  border: none !important;
+  border-radius: var(--radius-pill) !important;
+  box-shadow: var(--shadow-soft), var(--shadow-inner-highlight) !important;
+}
+
+#respond-now-btn:hover {
+  filter: brightness(1.08);
 }
 
 /* ==========================================================================
